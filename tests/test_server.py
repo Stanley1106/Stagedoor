@@ -54,6 +54,11 @@ class ServerTest(unittest.TestCase):
         self.assertIn("Draft", page)
         self.assertIn(">02<", page)  # deck count folio
 
+    def test_font_does_not_come_from_the_workspace(self):
+        resp, data = self.request("GET", "/publish/geist.woff2")
+        self.assertEqual((resp.status, resp.getheader("Content-Type")), (200, "font/woff2"))
+        self.assertTrue(data.startswith("wOF2"))
+
     def test_publish_redirects_and_updates_status(self):
         resp, _ = self.request("POST", "/publish/publish", {"id": "alpha"})
         self.assertEqual(resp.status, 303)

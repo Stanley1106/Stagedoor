@@ -19,7 +19,9 @@ from urllib.parse import parse_qs, quote, urlsplit
 from .history import AUTOSAVE, PUBLISH, RESTORE, REV_RE
 from .store import DRAFT, LIVE, MODIFIED, ORPHANED, PAUSED, SLIDE_ID_RE, PublishError, Store
 
-FONT_PATH = Path("node_modules/@fontsource-variable/geist/files/geist-latin-wght-normal.woff2")
+# Shipped with Stagedoor (see geist-LICENSE.txt), so the page does not depend
+# on which fonts open-slide happens to install.
+FONT_PATH = Path(__file__).with_name("geist.woff2")
 
 ACTIONS = {
     # action: (verb for the confirmation notice, extra sentence)
@@ -391,7 +393,7 @@ class App:
 
     def font(self) -> bytes | None:
         try:
-            return (self.store.workspace / FONT_PATH).read_bytes()
+            return FONT_PATH.read_bytes()
         except OSError:
             return None
 
