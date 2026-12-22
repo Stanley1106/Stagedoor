@@ -36,8 +36,9 @@ freeze what visitors see while you rework it. Like Google Slides' version
 history, any earlier version can be restored, and restoring can be undone.
 
 It runs next to the editor and never patches open-slide: it relies only on
-the `open-slide build` CLI, the documented `slides/<id>/index.tsx` layout and
-git, so open-slide upgrades don't break it.
+the `open-slide build` CLI (and the content hashes in its asset names), the
+documented `slides/<id>/index.tsx` layout and git. Each deck keeps its own
+build, so an open-slide upgrade can't change or break what is already public.
 
 ## What you get
 
@@ -65,7 +66,7 @@ login. Each deck links to its **History**:
                    ┌──────────────────── container ─────────────────────┐
 slides-edit.…  ──► │ open-slide dev          127.0.0.1:5173  (editor)    │
   (behind Access)  │ publisher  /publish     127.0.0.1:8090              │
-                   │ slides-autosave   ~/deck/slides ──► git commits     │
+                   │ slides-autosave   ~/deck ──► git commits            │
                    │      │ snapshot + build                             │
                    │      ▼                                              │
 slides.…       ──► │ Caddy  ~/publish/current  127.0.0.1:8080  (public)  │
@@ -73,21 +74,22 @@ slides.…       ──► │ Caddy  ~/publish/current  127.0.0.1:8080  (public
 ```
 
 - **Publish** copies `slides/<id>` into a separate build workspace, runs
-  `open-slide build` there, and atomically swaps the new release in. Only
-  published decks are in the public build.
+  `open-slide build` for that deck alone, and atomically swaps in a release
+  put together from every published deck's build. A deck that doesn't build
+  never holds up the others.
 - **Live** is where a deck goes once published. When you edit it, the public
   copy updates about a minute after you stop, so half-made changes don't
   flash up mid-edit. *Sync Now* skips the wait.
 - **Pause** freezes the public copy. Edits pile up as *unpublished changes*;
   *Publish Changes* pushes them once and stays paused, *Resume* goes live
   again.
-- **Unpublish** removes the deck and rebuilds.
+- **Unpublish** removes the deck right away; nothing is built.
 - **A failed build** rolls the snapshot back and leaves the public site as it
   was. A live deck that fails to build shows *Sync failed* and is retried
   after your next edit, not in a loop.
-- **Autosave** commits `slides/` to git about 30 seconds after edits stop
-  (at least every 5 minutes during long agent runs), whoever made them:
-  inspector, agent panel or a text editor. Every publish is committed too and
+- **Autosave** commits `slides/`, `themes/` and `assets/` to git about 30
+  seconds after edits stop (at least every 5 minutes during long agent runs),
+  whoever made them: inspector, agent panel or a text editor. Every publish is committed too and
   marked *Public*.
 - **Restore** writes an earlier version back into the editor and commits it.
   What was there before is committed first, so *Undo* is one click. A live
@@ -168,7 +170,7 @@ resolvers with `pct set <vmid> --nameserver "<ip> <ip>"`.
 | Edit | `https://slides-edit.example.com` |
 | Publish | `https://slides-edit.example.com/publish` |
 | History | `https://slides-edit.example.com/publish/history/<deck-id>` |
-| Share | `https://slides.example.com/<deck-id>` — redirects to `/s/<deck-id>`; add `?p=3` to open page 3 |
+| Share | `https://slides.example.com/<deck-id>` — redirects to `/s/<deck-id>`; add `?p=3` to open page 3. Link previews show the deck's title |
 
 The same actions from a shell in the container:
 
@@ -217,14 +219,17 @@ Stagedoor controls **what is public** and **gets you back** from a bad edit.
 ## Limitations
 
 - `themes/` and `assets/` are shared by every deck and are copied on each
-  build. Editing a shared theme reaches the public site the next time *any*
-  deck is published or synced, and doesn't by itself trigger a sync.
+  build. Editing a shared theme reaches a public deck the next time *that*
+  deck is published or synced, and doesn't by itself trigger a sync. To update
+  every public deck at once, run `rebuild`.
 - The editor finds decks when it starts. If you copy a deck folder into
   `slides/` from outside the editor, restart it with
   `systemctl restart openslide-dev`.
 - One build runs at a time; a publish takes a few seconds.
-- History covers `slides/<id>`. Shared `themes/` and `assets/` are not
-  versioned per deck.
+- History covers `slides/<id>`. Shared `themes/` and `assets/` are committed
+  too, but going back to an earlier one takes git.
+- A deck can't import files from another deck's folder; put shared files in
+  `themes/` or `assets/`.
 - Edits made in the last ~30 seconds aren't in history yet; the History page
   says so when that's the case.
 
@@ -235,7 +240,9 @@ su - slide -c 'cd deck && npm update @open-slide/core'
 systemctl restart openslide-dev
 ```
 
-Published decks keep serving their last build until you republish them.
+Published decks keep the build they have until you next publish or sync them.
+To move them all to the new version, run `rebuild`; a deck that no longer
+builds keeps its previous build.
 
 ## Development
 
@@ -251,4 +258,5 @@ like open-slide itself: `feat(publisher): …`, `fix(deploy): …`, `docs: …`.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The bundled Geist font is under the
+[SIL Open Font License](publisher/geist-LICENSE.txt).
