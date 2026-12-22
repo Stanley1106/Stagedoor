@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import filecmp
 import hashlib
+import html
 import json
 import os
 import re
@@ -49,6 +50,7 @@ from .history import History, HistoryError
 
 SLIDE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 TITLE_RE = re.compile(r"\btitle\s*:\s*(['\"`])(.+?)\1")
+PAGE_TITLE_RE = re.compile(r"<title\b[^>]*>.*?</title>", re.IGNORECASE | re.DOTALL)
 
 # Files copied from the live workspace into the build workspace before each build.
 WORKSPACE_FILES = ("package.json", "open-slide.config.ts", "tsconfig.json")
@@ -115,6 +117,19 @@ def read_title(deck_dir: Path) -> str | None:
         return None
     match = TITLE_RE.search(source)
     return match.group(2) if match else None
+
+
+def with_title(page: str, title: str) -> str:
+    """Name the deck in its page, for link previews.
+
+    open-slide sets the title from script, which chat apps don't run. A page
+    without a <head> is left as it is.
+    """
+    text = html.escape(title, quote=True)
+    tags = f'<title>{text}</title>\n    <meta property="og:title" content="{text}" />'
+    if PAGE_TITLE_RE.search(page):
+        return PAGE_TITLE_RE.sub(lambda _: tags, page, count=1)
+    return page.replace("</head>", f"{tags}\n  </head>", 1)
 
 
 def _deck_ids(slides_dir: Path) -> set[str]:
@@ -426,6 +441,9 @@ class Store:
         if not ok:
             shutil.rmtree(out, ignore_errors=True)
             raise PublishError("Build failed; the public site was not changed.", log)
+        page = out / "index.html"
+        titled = with_title(page.read_text(encoding="utf-8"), read_title(snapshot) or deck_id)
+        page.write_text(titled, encoding="utf-8")
         return out
 
     def _release(self, deck_ids: set[str], fresh: dict[str, Path] | None = None) -> None:

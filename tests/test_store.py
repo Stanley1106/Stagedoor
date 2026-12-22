@@ -20,6 +20,7 @@ from publisher.store import (  # noqa: E402
     PUBLISHED,
     PublishError,
     Store,
+    with_title,
 )
 
 # Stands in for `open-slide build --out-dir {out}`: writes the deck ids it was
@@ -35,7 +36,7 @@ FAKE_BUILD = textwrap.dedent(
         print("boom: deck failed to compile")
         sys.exit(1)
     (out / "assets").mkdir(parents=True)
-    (out / "index.html").write_text(",".join(slides))
+    (out / "index.html").write_text("<title>open-slide</title>" + ",".join(slides))
     clash = any((Path("slides") / s / "CLASH").exists() for s in slides)
     (out / "assets" / "shared.js").write_text("other" if clash else "same")
     for s in slides:
@@ -78,7 +79,7 @@ class StoreTest(unittest.TestCase):
         """Public deck ids, checking that each page was built from its deck alone."""
         pages = sorted((self.store.current / "s").glob("*.html"))
         for page in pages:
-            self.assertEqual(page.read_text(), page.stem)
+            self.assertEqual(page.read_text(encoding="utf-8").rsplit(">", 1)[-1], page.stem)
         return ",".join(page.stem for page in pages)
 
     def test_new_decks_are_drafts_and_nothing_is_served(self):
@@ -157,6 +158,18 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(self.served(), "alpha")
         self.store.unpublish("alpha")
         self.assertEqual(self.served(), "")
+
+    def test_public_page_carries_the_deck_title(self):
+        self.add_deck("alpha", 'Q&A "簡報"')
+        self.store.publish("alpha")
+        page = (self.store.current / "s" / "alpha.html").read_text(encoding="utf-8")
+        self.assertIn("<title>Q&amp;A &quot;簡報&quot;</title>", page)
+        self.assertIn('<meta property="og:title" content="Q&amp;A &quot;簡報&quot;" />', page)
+        self.assertNotIn("open-slide", page)
+
+    def test_title_is_added_when_the_page_has_none(self):
+        self.assertIn("<title>A \\1</title>", with_title("<head></head>", "A \\1"))
+        self.assertEqual(with_title("no head", "A"), "no head")
 
     def test_unpublish_does_not_build_and_removes_the_decks_files(self):
         self.store.publish("alpha")
