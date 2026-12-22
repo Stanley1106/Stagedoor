@@ -2,11 +2,16 @@
 
 Layout of the data directory::
 
-    <data>/stage/            build workspace holding only published decks
-        slides/<id>/         snapshot of a deck taken when it was published
+    <data>/stage/slides/<id>/  snapshot of a deck taken when it was published
+    <data>/work/             build workspace, holding one deck at a time
+        slides/<id>/         the deck being built
         themes/ assets/      copied from the live workspace on every build
         node_modules         symlink to the live workspace's node_modules
-    <data>/releases/<ts>/    output of each successful build
+    <data>/builds/<id>/      each published deck's own build output
+    <data>/releases/<ts>/    the public site, put together from those builds
+        s/<id>.html          a deck's page
+        assets/              every deck's files; their names carry a content
+                             hash, so decks can share one directory
     <data>/current           symlink to the release being served
     <data>/last-build.log    output of the most recent build
     <data>/published.json    per published deck: when it was last published
@@ -14,8 +19,10 @@ Layout of the data directory::
                              when the workspace is a git repo, the commit that
                              holds the published content
 
-The live workspace is never modified. A deck is public only once its snapshot
-is in ``stage/slides`` and a build containing it has been swapped in.
+The live workspace is never modified. Decks are built one by one, so a deck
+that doesn't build can't hold up the others, and a public deck keeps the build
+it has until it is published again, whatever open-slide version is installed.
+Unpublishing needs no build at all.
 
 Published decks are *live* by default: ``sync_ready`` republishes them once
 their editor copy has changed and then sat untouched for a while. A *paused*
@@ -24,6 +31,7 @@ deck keeps its public snapshot until it is published again or resumed.
 
 from __future__ import annotations
 
+import filecmp
 import hashlib
 import json
 import os
@@ -42,7 +50,7 @@ from .history import History, HistoryError
 SLIDE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 TITLE_RE = re.compile(r"\btitle\s*:\s*(['\"`])(.+?)\1")
 
-# Files copied from the live workspace into the stage before each build.
+# Files copied from the live workspace into the build workspace before each build.
 WORKSPACE_FILES = ("package.json", "open-slide.config.ts", "tsconfig.json")
 # Directories shared by every deck, copied wholesale before each build.
 SHARED_DIRS = ("themes", "assets")
@@ -119,6 +127,30 @@ def _deck_ids(slides_dir: Path) -> set[str]:
     }
 
 
+def _replace_dir(new: Path, target: Path) -> None:
+    old = target.with_name(f".{target.name}.previous")
+    shutil.rmtree(old, ignore_errors=True)
+    if target.exists():
+        target.rename(old)
+    new.rename(target)
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def _merge(build: Path, site: Path) -> None:
+    """Add a deck's files, all but its index.html, to the site."""
+    for src in sorted(p for p in build.rglob("*") if p.is_file()):
+        name = src.relative_to(build)
+        if name == Path("index.html"):
+            continue
+        dst = site / name
+        if not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        elif not filecmp.cmp(src, dst, shallow=False):
+            # Never serve one deck another deck's file.
+            raise PublishError(f"Two decks need different versions of {name.as_posix()}; the public site was not changed.")
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -130,6 +162,8 @@ class Store:
         self.data = Path(data_dir)
         self.build_cmd = build_cmd
         self.stage = self.data / "stage"
+        self.work = self.data / "work"
+        self.builds = self.data / "builds"
         self.releases = self.data / "releases"
         self.current = self.data / "current"
         self.log_file = self.data / "last-build.log"
@@ -198,7 +232,7 @@ class Store:
             source = self.live_slides / deck_id
             mode = self._state().get(deck_id, {}).get("mode", LIVE)
             rev = self._record_version(deck_id)
-            self._change_and_build(deck_id, lambda target: shutil.copytree(source, target))
+            self._publish_snapshot(deck_id, source)
             self._sync_failures.pop(deck_id, None)
             entry = {"published_at": _now_iso(), "mode": mode}
             if rev:
@@ -210,7 +244,9 @@ class Store:
         with self.lock:
             if deck_id not in _deck_ids(self.stage_slides):
                 raise PublishError(f"Deck '{deck_id}' is not published.")
-            self._change_and_build(deck_id, lambda target: None)
+            self._release(_deck_ids(self.stage_slides) - {deck_id})
+            shutil.rmtree(self.stage_slides / deck_id)
+            shutil.rmtree(self.builds / deck_id, ignore_errors=True)
             self._sync_failures.pop(deck_id, None)
             self._set_state(deck_id, None)
 
@@ -238,10 +274,28 @@ class Store:
         self._set_mode(deck_id, LIVE)
 
     def rebuild(self) -> None:
-        """Rebuild the public site from the current snapshots."""
+        """Build every snapshot again, e.g. to move decks to a new open-slide.
+
+        A deck that fails keeps the build it has; the rest still go out.
+        """
         with self.lock:
-            self._prepare_stage()
-            self._build()
+            public = _deck_ids(self.stage_slides)
+            failed, logs = [], []
+            for deck_id in sorted(public):
+                try:
+                    built = self._build(deck_id, self.stage_slides / deck_id)
+                except PublishError as exc:
+                    if not (self.builds / deck_id).is_dir():
+                        raise PublishError(f"{deck_id}: {exc}", exc.log) from exc
+                    failed.append(deck_id)
+                    logs.append(exc.log)
+                else:
+                    _replace_dir(built, self.builds / deck_id)
+            self._release(public)
+            if failed:
+                raise PublishError(
+                    f"Build failed for {', '.join(failed)}; the previous build stays public.", "\n".join(logs)
+                )
 
     def sync_ready(self, delay: float, now: float | None = None) -> list[str]:
         """Republish live decks whose edits have been quiet for ``delay`` seconds.
@@ -313,53 +367,53 @@ class Store:
         if not SLIDE_ID_RE.match(deck_id or ""):
             raise PublishError("Invalid deck id.")
 
-    def _change_and_build(self, deck_id: str, place) -> None:
-        """Swap one deck's snapshot, build, and roll back if the build fails."""
-        self._prepare_stage()
-        target = self.stage_slides / deck_id
-        backup = self.stage_slides / f".{deck_id}.previous"
-        shutil.rmtree(backup, ignore_errors=True)
-        if target.exists():
-            target.rename(backup)
-        try:
-            place(target)
-            self._build()
-        except BaseException:
-            shutil.rmtree(target, ignore_errors=True)
-            if backup.exists():
-                backup.rename(target)
-            raise
-        shutil.rmtree(backup, ignore_errors=True)
+    def _publish_snapshot(self, deck_id: str, source: Path) -> None:
+        """Snapshot a deck, build it and put it on the public site.
 
-    def _prepare_stage(self) -> None:
+        Nothing public changes until the deck and the new release are ready.
+        """
         self.stage_slides.mkdir(parents=True, exist_ok=True)
-        self.releases.mkdir(parents=True, exist_ok=True)
+        snapshot = self.stage_slides / f".{deck_id}.next"
+        shutil.rmtree(snapshot, ignore_errors=True)
+        try:
+            shutil.copytree(source, snapshot)
+            built = self._build(deck_id, snapshot)
+            self._release(_deck_ids(self.stage_slides) | {deck_id}, {deck_id: built})
+            _replace_dir(built, self.builds / deck_id)
+            _replace_dir(snapshot, self.stage_slides / deck_id)
+        finally:
+            shutil.rmtree(snapshot, ignore_errors=True)
+
+    def _prepare_work(self, deck_id: str, snapshot: Path) -> None:
+        self.work.mkdir(parents=True, exist_ok=True)
         for name in WORKSPACE_FILES:
             src = self.workspace / name
             if src.is_file():
-                shutil.copy2(src, self.stage / name)
+                shutil.copy2(src, self.work / name)
         for name in SHARED_DIRS:
-            dst = self.stage / name
+            dst = self.work / name
             shutil.rmtree(dst, ignore_errors=True)
             src = self.workspace / name
             if src.is_dir():
                 shutil.copytree(src, dst)
-        modules = self.stage / "node_modules"
+        shutil.rmtree(self.work / "slides", ignore_errors=True)
+        shutil.copytree(snapshot, self.work / "slides" / deck_id)
+        modules = self.work / "node_modules"
         if not modules.is_symlink():
             shutil.rmtree(modules, ignore_errors=True)
             modules.symlink_to(self.workspace / "node_modules", target_is_directory=True)
 
-    def _build(self) -> None:
-        out = self.releases / time.strftime("%Y%m%d-%H%M%S")
-        suffix = 1
-        while out.exists():
-            out = out.with_name(f"{out.name.split('.')[0]}.{suffix}")
-            suffix += 1
+    def _build(self, deck_id: str, snapshot: Path) -> Path:
+        """Build one deck on its own; returns the directory with the output."""
+        self._prepare_work(deck_id, snapshot)
+        self.builds.mkdir(parents=True, exist_ok=True)
+        out = self.builds / f".{deck_id}.next"
+        shutil.rmtree(out, ignore_errors=True)
         cmd = [part.replace("{out}", str(out)) for part in shlex.split(self.build_cmd)]
         try:
             proc = subprocess.run(
                 cmd,
-                cwd=self.stage,
+                cwd=self.work,
                 capture_output=True,
                 text=True,
                 timeout=600,
@@ -372,7 +426,37 @@ class Store:
         if not ok:
             shutil.rmtree(out, ignore_errors=True)
             raise PublishError("Build failed; the public site was not changed.", log)
+        return out
+
+    def _release(self, deck_ids: set[str], fresh: dict[str, Path] | None = None) -> None:
+        """Put the decks' builds together as a new release and serve it."""
+        builds = {deck_id: self.builds / deck_id for deck_id in deck_ids} | (fresh or {})
+        for deck_id in sorted(deck_ids):
+            if not builds[deck_id].is_dir():  # published before decks had their own build
+                try:
+                    built = self._build(deck_id, self.stage_slides / deck_id)
+                except PublishError as exc:
+                    raise PublishError(f"{deck_id}: {exc}", exc.log) from exc
+                _replace_dir(built, builds[deck_id])
+        self.releases.mkdir(parents=True, exist_ok=True)
+        out = self._new_release_dir()
+        try:
+            (out / "s").mkdir(parents=True)
+            for deck_id in sorted(deck_ids):
+                _merge(builds[deck_id], out)
+                shutil.copy2(builds[deck_id] / "index.html", out / "s" / f"{deck_id}.html")
+        except BaseException:
+            shutil.rmtree(out, ignore_errors=True)
+            raise
         self._activate(out)
+
+    def _new_release_dir(self) -> Path:
+        out = self.releases / time.strftime("%Y%m%d-%H%M%S")
+        suffix = 1
+        while out.exists():
+            out = out.with_name(f"{out.name.split('.')[0]}.{suffix}")
+            suffix += 1
+        return out
 
     def _activate(self, release: Path) -> None:
         tmp = self.data / ".current.tmp"

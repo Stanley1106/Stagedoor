@@ -1,4 +1,5 @@
 import shlex
+import shutil
 import sys
 import tempfile
 import textwrap
@@ -21,8 +22,9 @@ from publisher.store import (  # noqa: E402
     Store,
 )
 
-# Stands in for `open-slide build --out-dir {out}`: writes the published deck
-# ids into index.html, and fails if any deck contains a file named FAIL.
+# Stands in for `open-slide build --out-dir {out}`: writes the deck ids it was
+# given into index.html, plus one asset per deck and one they share. Fails if a
+# deck contains a file named FAIL; a file named CLASH changes the shared asset.
 FAKE_BUILD = textwrap.dedent(
     """
     import sys
@@ -32,8 +34,12 @@ FAKE_BUILD = textwrap.dedent(
     if any((Path("slides") / s / "FAIL").exists() for s in slides):
         print("boom: deck failed to compile")
         sys.exit(1)
-    out.mkdir(parents=True)
+    (out / "assets").mkdir(parents=True)
     (out / "index.html").write_text(",".join(slides))
+    clash = any((Path("slides") / s / "CLASH").exists() for s in slides)
+    (out / "assets" / "shared.js").write_text("other" if clash else "same")
+    for s in slides:
+        (out / "assets" / f"{s}.js").write_text((Path("slides") / s / "index.tsx").read_text())
     """
 )
 
@@ -69,7 +75,11 @@ class StoreTest(unittest.TestCase):
         return {d.id: d.status for d in self.store.decks()}
 
     def served(self):
-        return (self.store.current / "index.html").read_text()
+        """Public deck ids, checking that each page was built from its deck alone."""
+        pages = sorted((self.store.current / "s").glob("*.html"))
+        for page in pages:
+            self.assertEqual(page.read_text(), page.stem)
+        return ",".join(page.stem for page in pages)
 
     def test_new_decks_are_drafts_and_nothing_is_served(self):
         self.assertEqual(self.status(), {"alpha": DRAFT, "beta": DRAFT})
@@ -133,6 +143,52 @@ class StoreTest(unittest.TestCase):
         published = (self.store.stage_slides / "alpha" / "index.tsx").read_text()
         self.assertNotIn("broken v2", published)
         self.assertEqual(self.served(), "alpha")
+
+    def test_a_deck_that_no_longer_builds_does_not_block_the_others(self):
+        self.store.publish("alpha")
+        self.store.publish("beta")
+        # As after an open-slide upgrade that alpha's snapshot does not survive.
+        (self.store.stage_slides / "alpha" / "FAIL").write_text("")
+        self.add_deck("beta", "Beta deck", body="v2")
+        self.store.publish("beta")
+        self.assertEqual(self.served(), "alpha,beta")
+        self.assertIn("v2", (self.store.current / "assets" / "beta.js").read_text())
+        self.store.unpublish("beta")
+        self.assertEqual(self.served(), "alpha")
+        self.store.unpublish("alpha")
+        self.assertEqual(self.served(), "")
+
+    def test_unpublish_does_not_build_and_removes_the_decks_files(self):
+        self.store.publish("alpha")
+        self.store.publish("beta")
+        self.store.build_cmd = "false"
+        self.store.unpublish("alpha")
+        self.assertEqual(sorted(p.name for p in (self.store.current / "assets").iterdir()), ["beta.js", "shared.js"])
+
+    def test_decks_needing_different_files_of_the_same_name_are_refused(self):
+        self.store.publish("alpha")
+        (self.ws / "slides" / "beta" / "CLASH").write_text("")
+        with self.assertRaises(PublishError) as ctx:
+            self.store.publish("beta")
+        self.assertIn("assets/shared.js", str(ctx.exception))
+        self.assertEqual(self.served(), "alpha")
+        self.assertEqual(self.status()["beta"], DRAFT)
+
+    def test_rebuild_keeps_the_previous_build_of_a_failing_deck(self):
+        self.store.publish("alpha")
+        self.store.publish("beta")
+        (self.store.stage_slides / "alpha" / "FAIL").write_text("")
+        with self.assertRaises(PublishError) as ctx:
+            self.store.rebuild()
+        self.assertIn("alpha", str(ctx.exception))
+        self.assertIn("boom", ctx.exception.log)
+        self.assertEqual(self.served(), "alpha,beta")
+
+    def test_decks_published_before_per_deck_builds_are_built_when_needed(self):
+        self.store.publish("alpha")
+        shutil.rmtree(self.store.builds)
+        self.store.publish("beta")
+        self.assertEqual(self.served(), "alpha,beta")
 
     def test_rejects_bad_ids(self):
         for bad in ("../etc", "a/b", "", ".hidden", "x y"):
@@ -233,11 +289,11 @@ class StoreTest(unittest.TestCase):
         self.assertIsNone(self.store.decks()[0].sync_error)
         self.assertIn("boom", log_before)
 
-    def test_stage_links_node_modules_and_copies_config(self):
+    def test_build_workspace_links_node_modules_and_copies_config(self):
         self.store.publish("alpha")
-        self.assertTrue((self.store.stage / "node_modules").is_symlink())
-        self.assertTrue((self.store.stage / "open-slide.config.ts").is_file())
-        self.assertTrue((self.store.stage / "themes").is_dir())
+        self.assertTrue((self.store.work / "node_modules").is_symlink())
+        self.assertTrue((self.store.work / "open-slide.config.ts").is_file())
+        self.assertTrue((self.store.work / "themes").is_dir())
 
 
 if __name__ == "__main__":

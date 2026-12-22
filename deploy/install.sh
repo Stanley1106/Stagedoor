@@ -82,8 +82,9 @@ STAGEDOOR_BASE_PATH=/publish
 STAGEDOOR_PUBLIC_URL=https://${PUBLIC_HOST}/s/{id}
 EOF
 install -d -o "${SLIDE_USER}" -g "${SLIDE_USER}" "${DATA_DIR}"
-if [[ ! -e "${DATA_DIR}/current" ]]; then
-  echo "no public release yet; building an empty site"
+if [[ ! -d "${DATA_DIR}/builds" ]]; then
+  # First install, or an upgrade from a version that built all decks together.
+  echo "building the public site"
   as_user "set -a; . /etc/stagedoor/publisher.env; cd ${APP_DIR} && python3 -m publisher rebuild"
 fi
 

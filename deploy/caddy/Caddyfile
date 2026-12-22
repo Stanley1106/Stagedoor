@@ -21,7 +21,14 @@
 	}
 	redir @shortlink /s/{re.slide.1} 302
 
+	# Each deck has its own page; /s/my-deck/... belongs to it too. Anything
+	# that isn't published is a plain 404.
+	@deck path_regexp deck ^/s/([A-Za-z0-9_-]+)(/.*)?$
+	rewrite @deck /s/{re.deck.1}.html
+
 	encode gzip
-	try_files {path} /index.html
 	file_server
+	handle_errors {
+		respond "{err.status_code} {err.status_text}"
+	}
 }
