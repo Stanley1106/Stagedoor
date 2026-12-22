@@ -1,6 +1,6 @@
-# Commits slides/ to git about 30 seconds after edits settle (at most every
-# 5 minutes while editing never stops). These commits are the versions on
-# Stagedoor's History page.
+# Commits slides/, themes/ and assets/ to git about 30 seconds after edits
+# settle (at most every 5 minutes while editing never stops). The slides/
+# commits are the versions on Stagedoor's History page.
 [Unit]
 Description=Stagedoor autosave (open-slide decks to git)
 After=local-fs.target
