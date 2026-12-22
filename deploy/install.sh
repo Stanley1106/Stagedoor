@@ -120,7 +120,7 @@ sleep 3
 for svc in openslide-dev stagedoor slides-autosave caddy; do printf '%-22s %s\n' "$svc" "$(systemctl is-active "$svc")"; done
 curl -fsS -o /dev/null -w "editor    %{http_code}\n" -H "Host: ${EDIT_HOST}" http://127.0.0.1:5173/ || true
 curl -fsS -o /dev/null -w "publisher %{http_code}\n" http://127.0.0.1:8090/publish/healthz || true
-curl -fsS -o /dev/null -w "public    %{http_code}\n" http://127.0.0.1:8080/ || true
+curl -sS -o /dev/null -w "public    %{http_code} (404 is expected: only /s/<deck-id> pages exist)\n" http://127.0.0.1:8080/ || true
 
 cat <<EOF
 
